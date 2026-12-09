@@ -2,6 +2,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Petri Dash Vault</title>
+<meta name="claude:search" content="An 8-bit lab minigame collection where players help curate a protein structure atlas: slicing models to find what differs, dragging alignment entries into matching groups, and naming the family of a mystery model. Sessions earn stars and power-ups for a microbial racing game. Citizen-science curation game, puzzle arcade.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -808,7 +809,7 @@ $("#toDash").onclick = () => showView("dash");
 try { if (localStorage.getItem("pd.view") === "dash") showView("dash"); } catch (e) { }
 
 /* ================================================================ data: index of every entry, shards loaded on demand */
-const APP = { index: [], byPs: {}, shards: {}, seen: new Map(), players: 0, prio: new Map(), cur: null };
+const APP = { index: [], byPs: {}, shards: {}, seen: new Map(), seenT: new Map(), players: 0, prio: new Map(), cur: null };
 const Q_NAME = ["no model", "AlphaFold2", "AlphaFold3", "experimental"];
 function b64u8(s) { const bin = atob(s), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }
 function decodeCA(s, n) {
@@ -1159,6 +1160,18 @@ const sysOf = p => PACK_SYS[p.pack] || p.pack;
 /* Calibration rounds: GOLD_PER_SESSION rounds of every session are built on settled entries only (need of GOLD_ND or less, confirmed class), where the right answer is known.
    They look like any other round. Their score is saved with the round (ctl) and tells the curation analysis how much weight a player's other answers deserve. */
 const GOLD_PER_SESSION = 2, GOLD_ND = 20;
+/* Focus set (from 2026-12-09). Until every entry below has FOCUS.goal answers in each game type it can be played in, curation rounds are dealt from these small datasets only,
+   so several players review the same entries and the first curation decisions can be reached. Calibration rounds still come from settled entries anywhere.
+   FOCUS.prior: answers already given up to 2026-12-09 (lab database and the website's Google Sheet; skipped, calibration and under-3-s answers not counted; Group sort counted as Drag-and-Match).
+   Answers after FOCUS.since are added live from the lab database where there is one. Set FOCUS.ps to [] to deal from the whole Atlas again. */
+const FOCUS = { ps: ["gitx_A", "gitx_B", "gldlm_A", "gldlm_B"], label: "ZorAB / GldLM", goal: 3, since: 1796774400, prior: {"gitx_A:T001":{"O":1},"gitx_A:T005":{"O":1},"gitx_A:T006":{"O":1},"gitx_A:T007":{"O":1,"N":1},"gitx_A:T017":{"M":1},"gitx_A:T020":{"N":1},"gitx_A:T028":{"O":1},"gitx_B:T002":{"O":1,"N":1},"gitx_B:T006":{"M":1},"gitx_B:T008":{"M":1,"O":1},"gitx_B:T010":{"O":1},"gitx_B:T013":{"M":1},"gitx_B:T023":{"M":1},"gitx_B:T024":{"N":1},"gldlm_A:G018":{"M":1},"gldlm_A:G020":{"M":1},"gldlm_A:G024":{"M":1},"gldlm_B:G009":{"O":1},"gldlm_B:G012":{"O":1}} };
+const focusCount = (key, t) => ((FOCUS.prior[key] || {})[t] || 0) + (APP.seenT.get(t + ":" + key) || 0);
+function focusTypes(p, i) { const t = []; if (p.models >= 8 && p.md[i]) t.push("M"); if (p.n >= 24) t.push("O"); if (p.canN) t.push("N"); return t; }
+function focusLeft() {                                                   // answers still needed across the focus set, and the entries still short of the goal
+  let need = 0, open = 0, n = 0;
+  APP.index.filter(p => FOCUS.ps.includes(p.id)).forEach(p => { for (let i = 0; i < p.n; i++) { n++; let s = 0; focusTypes(p, i).forEach(t => { s += Math.max(0, FOCUS.goal - focusCount(ckey(p.id, p.ids[i]), t)); }); need += s; if (s) open++; } });
+  return { need, open, n };
+}
 function dealNoRepeat(base) { let best = shuffle(base), bs = 99; for (let k = 0; k < 60 && bs > 0; k++) { const d = shuffle(base); let rp = 0; for (let i = 1; i < d.length; i++) if (d[i] === d[i - 1]) rp++; if (rp < bs) { bs = rp; best = d; } } return best; }
 function makeDeck() {                                                    // every session deals its own order of games: the mix follows TYPE_W with a little play, and no game comes twice in a row where that can be helped
   const ts = Object.keys(TYPE_W), cnt = {}; let left = ROUNDS;
@@ -1174,14 +1187,15 @@ function makeSysDeck() {                                                 // each
   return dealNoRepeat(base);
 }
 function planNext() {
-  const gold = S.goldAt.has(S.di), fresh = { M: [], O: [], G: [], N: [] }, again = { M: [], O: [], G: [], N: [] }, last = S.last || {};
+  const gold = S.goldAt.has(S.di), fx = S.focus && !gold, fresh = { M: [], O: [], G: [], N: [] }, again = { M: [], O: [], G: [], N: [] }, last = S.last || {};
   for (const p of APP.index) {
+    if (fx && !FOCUS.ps.includes(p.id)) continue;                                                        // focus set: curation rounds only from its datasets
     const fam = p.nameList.length >= 2 && p.kind === "family", mOk = p.models >= 8, oOk = p.n >= 24;
     for (let i = 0; i < p.n; i++) {
       const id = p.ids[i], key = ckey(p.id, id); if (S.used.has(key)) continue;
       if (gold && p.nd[i] > GOLD_ND) continue;                                                              // calibration material: settled entries only
-      const w = gold ? 1 : Math.pow(0.08 + p.nd[i] / 100, 1.5) * coverageNeed(p.id, id) * (APP.prio.get(key) || 1);   // prio: what the daily curation analysis asks for (entries one vote short come first, agreed ones rest)
-      const put = t => { const d = TASKS.done.get(t + ":" + key);
+      const w0 = gold ? 1 : Math.pow(0.08 + p.nd[i] / 100, 1.5) * coverageNeed(p.id, id) * (APP.prio.get(key) || 1);   // prio: what the daily curation analysis asks for (entries one vote short come first, agreed ones rest)
+      const put = t => { const d = TASKS.done.get(t + ":" + key), w = fx ? w0 * Math.max(FOCUS.goal - focusCount(key, t), 0.1) : w0;   // focus set: entries short of the goal in this game type come first
         if (d && d.s === 2) again[t].push([p, i, w * Math.pow((TASKS.n - d.o + 1) / (TASKS.n + 1), 2)]);      // already submitted by this player: dealt again only when nothing new is left, the oldest first
         else fresh[t].push([p, i, d ? w * 0.15 : w]); };                                                      // skipped before: it may come back, but rarely
       if (mOk && p.md[i]) put("M");
@@ -1401,9 +1415,10 @@ function buildMd(sess) {
   return L.join("\n");
 }
 async function loadCoverage() {
-  APP.seen.clear(); APP.players = 0; if (!CAP.db) return;
+  APP.seen.clear(); APP.seenT.clear(); APP.players = 0; if (!CAP.db) return;
   try { const sn = await withTimeout(CAP.db.doc("curation/state").get(), 6000), d = sn && sn.exists ? sn.data() : null; if (d) { APP.prio = new Map(Object.entries(d.prio || {})); APP.cur = { date: d.date, ready: d.ready, sessions: d.sessions }; } } catch (e) { }
-  try { const snap = await withTimeout(CAP.db.collection("sessions").get(), 8000); snap.docs.forEach(d => { const x = d.data(); if (!x) return; APP.players++; if (CAP.uid && d.id === CAP.uid) tasksSeed(x.plays); (x.plays || []).forEach(p => (p.rounds || []).forEach(r => (r.ids || []).forEach(k => APP.seen.set(k, (APP.seen.get(k) || 0) + 1)))); }); } catch (e) { }
+  try { const snap = await withTimeout(CAP.db.collection("sessions").get(), 8000); snap.docs.forEach(d => { const x = d.data(); if (!x) return; APP.players++; if (CAP.uid && d.id === CAP.uid) tasksSeed(x.plays); (x.plays || []).forEach(p => (p.rounds || []).forEach(r => { (r.ids || []).forEach(k => APP.seen.set(k, (APP.seen.get(k) || 0) + 1));
+        if (p.start > FOCUS.since && r.ps && FOCUS.ps.includes(r.ps) && !r.skipped && !r.gold && (r.t || 0) >= 3) { const k = (r.type === "G" ? "O" : r.type) + ":" + r.ps + ":" + r.focus; APP.seenT.set(k, (APP.seenT.get(k) || 0) + 1); } })); }); } catch (e) { }
 }
 /* Every finished session is kept three ways: a list in this browser (the last 40 sessions, with their .md), one document per session in the lab database
    (sessions/<uid>/reports/<start>: nothing is ever overwritten) and, on request, a file on the player's computer. A session the database did not take stays marked unsynced and is retried at the next start. */
@@ -1471,7 +1486,7 @@ function settleSession(sess) {                                            // the
 }
 async function saveSession(sess, md) {
   const nst = sess.stars != null ? sess.stars : sess.rounds.filter(r => !r.skipped).length, total = sess.rounds.reduce((a, r) => a + r.value.points, 0);
-  const rec = { start: sess.start, end: sess.end, mode: "auto", seed: sess.seed, app: VERSION, total, stars: nst, pm: PTS_MULT, quality: sess.quality || null, rounds: sess.rounds.map(r => Object.assign({}, r.rec, { value: r.value.points, base: r.value.base, calib: r.calib })) };
+  const rec = { start: sess.start, end: sess.end, mode: "auto", seed: sess.seed, app: VERSION, focus: sess.focus ? FOCUS.label : null, total, stars: nst, pm: PTS_MULT, quality: sess.quality || null, rounds: sess.rounds.map(r => Object.assign({}, r.rec, { value: r.value.points, base: r.value.base, calib: r.calib })) };
   const rep = { start: sess.start, end: sess.end, total, stars: nst, alias: sess.alias || "anonymous", md, rec, synced: false };
   store("last", { rec, md });
   { const lb = (store("bests") || []).concat([{ start: sess.start, total, stars: nst }]).sort((a, b) => b.total - a.total).slice(0, 10); store("bests", lb); }
@@ -1502,6 +1517,10 @@ const SVG = {
   whack: '<svg viewBox="0 0 34 34" aria-hidden="true"><rect x="4" y="21" width="20" height="6" rx="2" fill="var(--mute)"/><rect x="7" y="14" width="20" height="6" rx="2" fill="var(--blade)"/><rect x="14" y="3" width="16" height="6" rx="2" fill="var(--hot)"/><path d="M22 10.5v3" stroke="var(--hot)" stroke-width="2.5" stroke-linecap="round"/></svg>',
   drag: '<svg viewBox="0 0 34 34" aria-hidden="true"><rect x="2" y="4" width="14" height="12" rx="3" fill="none" stroke="var(--blade)" stroke-width="2.5" stroke-dasharray="3 3"/><rect x="18" y="18" width="14" height="12" rx="3" fill="none" stroke="var(--ok)" stroke-width="2.5"/><path d="M12 12l9 9" stroke="var(--hot)" stroke-width="3" stroke-linecap="round"/></svg>'
 };
+function focusNote() {
+  if (!FOCUS.ps.length) return ""; const f = focusLeft(); if (!f.need) return "";
+  return '<p class="note" style="margin:0 0 12px"><b>Focus set: ' + esc(FOCUS.label) + '.</b> Every round now comes from the ' + f.n + ' entries of these small datasets (calibration rounds aside), so several players review the same entries and the first curation decisions can be reached. ' + f.open + ' entries still need answers.</p>';
+}
 async function showStart() {
   $("#play").hidden = true; $("#end").hidden = true; const s = $("#start"); s.hidden = false; ANIM.fns.clear(); S = null;
   $("#verTag").textContent = "v" + VERSION;
@@ -1513,7 +1532,7 @@ async function showStart() {
     '</div>' +
     '<div class="card">' +
     
-    '<div id="myrep"></div><div class="field"><label for="alias">Your name or initials</label><input type="text" id="alias" maxlength="40" autocomplete="off" placeholder="for the session record"></div>' +
+    focusNote() + '<div id="myrep"></div><div class="field"><label for="alias">Your name or initials</label><input type="text" id="alias" maxlength="40" autocomplete="off" placeholder="for the session record"></div>' +
     '<button class="btn pri big" id="go" type="button" style="width:100%">Start</button><p class="note" id="goNote" style="margin:10px 0 0"></p></div></div>';
   $("#alias").value = store("alias") || ""; renderMyReports(); syncPending().then(renderMyReports); $("#toDash").hidden = false; renderBank();
   if (!CAP.db) { const n = document.createElement("p"); n.className = "note"; n.textContent = SHEET_ON ? "When you finish a session, your curation results (your name or initials, your answers and scores) are sent to the lab so they count. A copy also stays in this browser." : "You are playing without the lab database, so your results stay in this browser. At the end, copy the session record and send it to whoever shared this game with you so it can count."; $("#go").before(n); }
@@ -1523,7 +1542,8 @@ async function startSession(alias, fixedSeed) {                          // a gi
   const seed = fixedSeed != null ? fixedSeed : Math.floor(Math.random() * 1e9); RND = mulberry32(seed);
   try { await TASKS.ready; } catch (e) { }
   S = { alias, seed, start: nowS(), used: new Set(), rounds: [], i: 0, streak: 0, last: null, next: null, deck: null, di: 0, dsN: new Map(), goldAt: new Set(), sysDeck: null };
-  S.deck = makeDeck(); S.sysDeck = makeSysDeck(); shuffle(Array.from({ length: ROUNDS }, (_, i) => i)).slice(0, GOLD_PER_SESSION).forEach(i => S.goldAt.add(i));
+  S.focus = FOCUS.ps.length > 0 && focusLeft().need > 0;
+  S.deck = makeDeck(); S.sysDeck = S.focus ? null : makeSysDeck(); shuffle(Array.from({ length: ROUNDS }, (_, i) => i)).slice(0, GOLD_PER_SESSION).forEach(i => S.goldAt.add(i));
   S.next = schedule(); await S.next.shard;
   $("#start").hidden = true; $("#end").hidden = true; $("#play").hidden = false; $("#toDash").hidden = true; await nextRound();
 }
